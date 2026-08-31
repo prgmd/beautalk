@@ -7,6 +7,7 @@ import time
 import requests as http
 from django.core.cache import cache
 from django.db import transaction
+from django.db.models import Count, Max, Min, Prefetch
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.permissions import AllowAny, IsAuthenticated
@@ -214,18 +215,32 @@ def _call_gms(messages, *, timeout=60, reasoning_effort=None):
         return None, Response({'error': ERR_CONNECT}, status=status.HTTP_502_BAD_GATEWAY)
 
 
+# LLM에 실어 보내는 입력의 상한.
+# 유료 API라서 요청 크기가 곧 비용이다. throttle이 호출 '횟수'만 막으므로
+# 한 번의 요청에 수십만 토큰짜리 history를 넣으면 하루 한도 안에서도 비용이 튄다.
+MAX_CONTENT_CHARS = 1000       # 한 발화 길이
+MAX_HISTORY_ITEMS = 30         # 최근 N개만 보냄
+MAX_HISTORY_ITEM_CHARS = 1000  # history 항목당 길이
+
+
 def _clean_history(raw_history):
     """role이 user/assistant이고 content가 있는 항목만 통과시킨다.
 
     프론트에서 잘못된 형식이 섞여도 LLM API 오류로 번지지 않도록 방어한다.
+    길이·개수 상한도 여기서 함께 적용한다 (요청 크기 = 비용).
     """
-    return [
-        h for h in raw_history
+    if not isinstance(raw_history, list):
+        return []
+    cleaned = [
+        {'role': h['role'], 'content': h['content'].strip()[:MAX_HISTORY_ITEM_CHARS]}
+        for h in raw_history
         if isinstance(h, dict)
         and h.get('role') in ('user', 'assistant')
         and isinstance(h.get('content'), str)
         and h['content'].strip()
     ]
+    # 오래된 것부터 버린다. 최근 맥락이 답변 품질에 더 중요하다.
+    return cleaned[-MAX_HISTORY_ITEMS:]
 
 
 # ──────────────────────────────────────────────
@@ -249,8 +264,11 @@ def _availability_hint(history) -> str:
     if n == 0:
         return ('현재까지 파악된 조건에 맞는 제품이 0개입니다. '
                 '조건(가격대·제형)을 넓히도록 자연스럽게 유도하세요.')
-    prices = list(qs.values_list('price', flat=True))
-    return (f'현재 조건에 맞는 제품 약 {n}개 (가격 {min(prices):,}~{max(prices):,}원). '
+    # 가격 범위는 DB에서 집계한다.
+    # values_list로 전체 price 컬럼을 파이썬으로 끌어와 min/max를 돌리면
+    # 이 함수가 매 채팅 메시지마다 호출되는 경로라 제품 수에 비례해 낭비가 커진다.
+    agg = qs.aggregate(lo=Min('price'), hi=Max('price'))
+    return (f'현재 조건에 맞는 제품 약 {n}개 (가격 {agg["lo"]:,}~{agg["hi"]:,}원). '
             f'충분하면 더 캐묻지 말고 추천으로 넘기세요.')
 
 
@@ -306,6 +324,32 @@ def _build_chat_prompt(user, availability='', weather='') -> str:
 - content: 채팅에 표시할 대화 답변 (2문장 이내, 제품 나열 금지)
 - ready: 제품군(또는 제형)이 정해졌으면 true. 가격·고민은 선택이며 이미 있으면 다시 묻지 마세요.
   특히 '제품군+가격' 또는 '제품군+피부정보'가 모이면 망설이지 말고 ready=true로 넘기세요."""
+
+
+def _load_json_object(raw):
+    """LLM 출력에서 JSON 객체를 꺼낸다. 실패하면 None.
+
+    모델이 코드펜스(```json)나 앞뒤 잡설을 섞어 보내는 일이 실제로 있었다.
+    대화 응답은 `_parse_chat_reply`에서 이미 복구하고 있었지만, 추천과 피부 매칭은
+    `json.loads(raw)`로 직파싱해서 펜스 한 번에 502가 났다. 복구 로직을 여기로 모아
+    세 경로가 같은 방식으로 견디게 한다.
+    """
+    text = (raw or '').strip()
+    text = re.sub(r'^```(?:json)?\s*', '', text, flags=re.IGNORECASE)
+    text = re.sub(r'\s*```$', '', text).strip()
+
+    a, b = text.find('{'), text.rfind('}')
+    sliced = text[a:b + 1] if (a != -1 and b > a) else ''
+    for candidate in (text, sliced):
+        if not candidate:
+            continue
+        try:
+            parsed = json.loads(candidate)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return None
 
 
 def _parse_chat_reply(raw):
@@ -366,9 +410,15 @@ class ChatView(APIView):
     throttle_scope = 'chat'  # 대화는 다발성 → 넉넉한 한도 (운영 100/day, DEBUG 무제한)
 
     def post(self, request):
-        content = request.data.get('content', '').strip()
+        content = request.data.get('content', '')
+        content = content.strip() if isinstance(content, str) else ''
         if not content:
             return Response({'error': 'content is required'}, status=status.HTTP_400_BAD_REQUEST)
+        if len(content) > MAX_CONTENT_CHARS:
+            return Response(
+                {'error': f'content는 {MAX_CONTENT_CHARS}자를 넘을 수 없습니다.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         history = _clean_history(request.data.get('history', []))
 
@@ -633,7 +683,9 @@ class RecommendView(APIView):
             return error
 
         try:
-            parsed = json.loads(raw)
+            parsed = _load_json_object(raw)
+            if parsed is None:
+                raise ValueError
             summary = (parsed.get('content') or '').strip()
             picks = parsed.get('products', [])
             if not isinstance(picks, list):
@@ -689,10 +741,16 @@ class RecommendationListView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
+        # products__product를 그냥 prefetch하면 제품마다 like_count COUNT가 한 번씩
+        # 더 나간다(ProductSerializer.get_like_count의 like_set.count() 폴백).
+        # 추천 배치 M건 × 제품 3개 = COUNT 3M회. annotate된 쿼리셋을 넘겨 없앤다.
         recommendations = (
             Recommendation.objects
             .filter(user=request.user.userinfo)
-            .prefetch_related('products__product')
+            .prefetch_related('products', Prefetch(
+                'products__product',
+                queryset=Product.objects.annotate(like_count=Count('like')),
+            ))
             .order_by('-created_at')
         )
         return Response(RecommendationSerializer(recommendations, many=True).data)
@@ -774,7 +832,8 @@ class SkinMatchView(APIView):
             return error
 
         try:
-            index = int(json.loads(raw).get('index', -1))
+            parsed = _load_json_object(raw)
+            index = int((parsed or {}).get('index', -1))
         except (json.JSONDecodeError, TypeError, ValueError, AttributeError):
             index = -1
         # 범위를 벗어난 값은 -1(매칭 실패)로 정규화

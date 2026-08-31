@@ -26,7 +26,10 @@ services:
       LANG: ko_KR.utf8
       POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
     ports:
-      - "${DB_PORT:-5432}:5432"
+      # 루프백에만 바인딩한다. "5432:5432"는 0.0.0.0 바인딩이라
+      # 같은 네트워크(공용 와이파이 등)에서 개발용 DB에 바로 접속할 수 있다.
+      # 기본 비밀번호까지 그대로면 사실상 열린 DB가 된다.
+      - "127.0.0.1:${DB_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:

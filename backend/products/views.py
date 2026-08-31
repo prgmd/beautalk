@@ -2,7 +2,7 @@ from rest_framework import generics, status
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from django.db.models import Count
+from django.db.models import Count, Prefetch
 from django.shortcuts import get_object_or_404
 
 from .models import Product, Like
@@ -83,12 +83,20 @@ class LikeListCreateView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        # select_related('product')로 N+1 쿼리를 방지한다.
+        # 제품 조회는 select_related로 1회에 끝낸다.
         # (찜 N개에 대해 제품을 매번 따로 조회하면 1 + N번 쿼리가 나간다)
+        #
+        # 다만 그것만으로는 부족했다. ProductSerializer.get_like_count는 annotate된
+        # like_count가 없으면 obj.like_set.count()로 폴백하므로, annotate를 태우지 않으면
+        # 제품마다 COUNT 쿼리가 한 번씩 더 나간다(찜 N개 → COUNT N회).
+        # Prefetch에 annotate된 쿼리셋을 넘겨 like_count를 미리 채워둔다.
         likes = (
             Like.objects
             .filter(user=request.user.userinfo)
-            .select_related('product')
+            .prefetch_related(Prefetch(
+                'product',
+                queryset=Product.objects.annotate(like_count=Count('like')),
+            ))
             .order_by('-created_at')
         )
         return Response(LikeSerializer(likes, many=True).data)

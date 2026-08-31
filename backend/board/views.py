@@ -2,7 +2,10 @@ from rest_framework import generics, status
 from rest_framework.permissions import IsAuthenticated, BasePermission, SAFE_METHODS
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from django.db.models import Count, Prefetch
 from django.shortcuts import get_object_or_404
+
+from products.models import Product
 
 from .models import Post, Comment, PostLike
 from .serializers import (
@@ -69,10 +72,17 @@ class PostListCreateView(generics.ListCreateAPIView):
 class PostDetailView(generics.RetrieveUpdateDestroyAPIView):
     """GET/PATCH/DELETE /api/v1/posts/<uuid>/ — 상세 / 수정·삭제(작성자만)."""
 
+    # 상세는 태그된 제품을 ProductSerializer로 중첩 직렬화한다.
+    # annotate 없이 prefetch만 하면 제품마다 like_count COUNT 쿼리가 따로 나가므로
+    # (get_like_count의 like_set.count() 폴백) annotate된 쿼리셋을 넘긴다.
     queryset = (
         Post.objects
         .select_related('user')
-        .prefetch_related('products', 'comments__user', 'likes')
+        .prefetch_related(
+            Prefetch('products', queryset=Product.objects.annotate(like_count=Count('like'))),
+            'comments__user',
+            'likes',
+        )
     )
     serializer_class = PostDetailSerializer
     permission_classes = [IsAuthenticated, IsAuthorOrReadOnly]
